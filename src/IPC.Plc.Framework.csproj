@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <Version>1.0.1</Version>
+    <PackageId>IPC.Plc.Framework</PackageId>
+    <Authors>IPC</Authors>
+    <Description>PLC communication, automatic polling and recovery in-process for .NET Framework 4.8.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>IPC;plc;net48</PackageTags>
+    <PackageIcon>logo.png</PackageIcon>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <EnableSourceLink>false</EnableSourceLink>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.Security" />
+    <Reference Include="Microsoft.CSharp" />
+    <PackageReference Include="Beckhoff.TwinCAT.Ads" Version="7.0.292" />
+    <PackageReference Include="EEIP.NetStandard" Version="1.0.1" />
+    <PackageReference Include="Lextm.SharpSnmpLib" Version="12.5.11" />
+    <PackageReference Include="NModbus" Version="3.0.83" />
+    <PackageReference Include="NModbus.Serial" Version="3.0.83" />
+    <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua.Client" Version="1.5.378.156" />
+    <PackageReference Include="BACnet" Version="4.0.0" />
+    <PackageReference Include="log4net" Version="3.6.0" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+    <PackageReference Include="System.Memory" Version="4.6.3" />
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="10.0.16" />
+    <PackageReference Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
+    <PackageReference Include="Secs4Net" Version="2.4.4" />
+    <PackageReference Include="AMQPNetLite" Version="2.5.1" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="IPC.Plc.Drivers/Native/DeviceTemplates.json" LogicalName="IPC.Plc.DeviceTemplates.json" />
+    <None Include="../logo.png;../README.md;../驱动清单.md;../LICENSE" Pack="true" PackagePath="/" />
+    <None Update="IPC.Plc.Drivers/licenses/**/*" Pack="true" PackagePath="licenses/" TargetPath="licenses/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

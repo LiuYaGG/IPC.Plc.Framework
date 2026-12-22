@@ -1,0 +1,371 @@
+#nullable disable warnings
+/*----------------------------------------------------------------
+* 项目名称 ：IPC.Plc.Communication.ModbusRtu
+* 项目描述 ：
+* 类 名 称 ：ModbusRtuClient
+* 类 描 述 ：
+* 所在的域 ：
+* 命名空间 ：IPC.Plc.Communication.ModbusRtu
+* 机器名称 ：UNKNOWN 
+* CLR 版本 ：10.0.0
+* 作    者 ：ipc
+* 创建时间 ：2026-06-23 17:52:06
+* 更新时间 ：2026-06-23 17:52:06
+* 版 本 号 ：v1.0.0.0
+*******************************************************************
+* Copyright @ ipc 2026. All rights reserved.
+*******************************************************************
+//----------------------------------------------------------------*/
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Ports;
+using IPC.Plc.Communication.Core;
+using IPC.Plc.Communication.ModbusTcp;
+using NModbus;
+using NModbus.Serial;
+
+namespace IPC.Plc.Communication.ModbusRtu
+{
+
+    public class ModbusRtuClient : IHaGuardedWriteClient, IPlcClient, IPlcBatchReadClient
+    {
+        private const int MaxReadCoils = NModbusMasterAdapter.MaxReadBits;
+        private const int MaxWriteCoils = NModbusMasterAdapter.MaxWriteBits;
+        private const int MaxReadRegisters = NModbusMasterAdapter.MaxReadRegisters;
+        private const int MaxWriteRegisters = NModbusMasterAdapter.MaxWriteRegisters;
+
+        private readonly PlcConnectionOptions _options;
+        private readonly PlcProtocol _protocol;
+        private readonly ModbusDriverOptions _driverOptions;
+        private SharedModbusSerialChannelLease _channelLease;
+        private NModbusMasterAdapter _adapter;
+
+        public ModbusRtuClient(PlcConnectionOptions options)
+            : this(options, PlcProtocol.ModbusRtu)
+        {
+        }
+
+        protected ModbusRtuClient(PlcConnectionOptions options, PlcProtocol protocol)
+        {
+            if (options == null)
+                throw new ArgumentNullException("options");
+            if (protocol != PlcProtocol.ModbusRtu && protocol != PlcProtocol.ModbusAscii)
+                throw new ArgumentOutOfRangeException("protocol");
+            _options = options;
+            _protocol = protocol;
+            _driverOptions = ModbusDriverOptions.Parse(options.DriverOptionsJson);
+        }
+
+        public bool IsConnected
+        {
+            get { return _channelLease != null && _channelLease.IsOpen && _adapter != null; }
+        }
+
+        public PlcProtocol Protocol
+        {
+            get { return _protocol; }
+        }
+
+        public void Connect()
+        {
+            Disconnect();
+
+            try
+            {
+                byte station = GetSlaveId();
+                _channelLease = SharedModbusSerialChannelRegistry.Acquire(_options, _protocol);
+                _adapter = _channelLease.CreateAdapter(station, _options.TimeoutMilliseconds);
+            }
+            catch
+            {
+                Disconnect();
+                throw;
+            }
+        }
+
+        public void Disconnect()
+        {
+            if (_adapter != null)
+            {
+                _adapter.Dispose();
+                _adapter = null;
+            }
+
+            if (_channelLease != null)
+            {
+                SharedModbusSerialChannelLease channelLease = _channelLease;
+                _channelLease = null;
+                channelLease.Dispose();
+            }
+        }
+
+        public PlcReadResult Read(string addressText, PlcDataType dataType, int elementCount, int elementOffset)
+        {
+            EnsureConnected();
+            if (elementCount <= 0)
+                elementCount = 1;
+
+            ModbusAddress address = ModbusAddress.Parse(addressText, dataType);
+            if (address.IsBitArea)
+            {
+                if (!ModbusDataCodec.IsBitType(dataType))
+                    throw new NotSupportedException("线圈/离散输入只能按 BOOL、Coil 或 Discrete Input 类型读取。");
+                int count = PlcDataTypeHelper.IsArray(dataType) ? elementCount : 1;
+                ModbusAddress start = address.OffsetBits(PlcDataTypeHelper.IsArray(dataType) ? elementOffset : 0);
+                bool[] bits = ReadBits(start.Area, start.Address, count);
+                return new PlcReadResult(GetTypeCode(start.Area), GetTypeName(start.Area), ModbusDataCodec.DecodeBits(dataType, bits, count));
+            }
+
+            if (ModbusDataCodec.IsBitOnlyType(dataType))
+                throw new NotSupportedException("Coil/Discrete Input 类型只能用于 Modbus 位区域地址。");
+
+            if (IsRegisterBitAccess(address, dataType))
+            {
+                int count = PlcDataTypeHelper.IsArray(dataType) ? elementCount : 1;
+                ModbusAddress start = address.OffsetBits(PlcDataTypeHelper.IsArray(dataType) ? elementOffset : 0);
+                int registerCount = (start.BitIndex + count + 15) / 16;
+                byte[] registerBytes = ReadRegisters(start.Area, start.Address, registerCount);
+                return new PlcReadResult(GetTypeCode(start.Area), GetTypeName(start.Area) + ".BIT", ModbusDataCodec.DecodeRegisterBits(dataType, registerBytes, start.BitIndex, count));
+            }
+
+            bool usesCount = PlcDataTypeHelper.IsArray(dataType) || dataType == PlcDataType.String;
+            int registerOffset = PlcDataTypeHelper.IsArray(dataType) ? ModbusDataCodec.GetRegisterOffset(dataType, elementOffset) : 0;
+            ModbusAddress registerStart = address.OffsetRegisters(registerOffset);
+            int registers = ModbusDataCodec.GetRegisterCount(dataType, usesCount ? elementCount : 1);
+            byte[] data = ReadRegisters(registerStart.Area, registerStart.Address, registers);
+            object value = ModbusDataCodec.DecodeRegisters(dataType, data, usesCount ? elementCount : 1, _driverOptions.ResolveDataFormat(_options.WordOrder));
+            return new PlcReadResult(GetTypeCode(registerStart.Area), GetTypeName(registerStart.Area), value);
+        }
+
+        public IList<PlcBatchReadResult> ReadMany(IList<PlcBatchReadRequest> requests)
+        {
+            EnsureConnected();
+            return ModbusBatchReadExecutor.ReadMany(requests, new ModbusBatchReadContext
+            {
+                ReadBits = ReadBits,
+                ReadRegisters = ReadRegisters,
+                GetTypeCode = GetTypeCode,
+                GetTypeName = GetTypeName,
+                MaxReadBits = MaxReadCoils,
+                MaxReadRegisters = MaxReadRegisters,
+                MaxGapPoints = _driverOptions.MaxBatchGapPoints,
+                DataFormat = _driverOptions.ResolveDataFormat(_options.WordOrder)
+            });
+        }
+
+        public void Write(string addressText, PlcDataType dataType, string valueText, int elementCount, int elementOffset)
+        {
+            if (dataType != PlcDataType.String) { Write(addressText, dataType, valueText, elementOffset); return; }
+            if (elementOffset != 0) throw new ArgumentException("Modbus 字符串不支持元素偏移，请调整起始地址。", nameof(elementOffset));
+            byte[] data = PlcStringCodec.EncodeFixed(valueText, elementCount, System.Text.Encoding.ASCII, 2);
+            ModbusAddress address = ModbusAddress.Parse(addressText, dataType);
+            if (address.IsReadOnly || address.IsBitArea || address.HasBitIndex)
+                throw new NotSupportedException("Modbus 字符串只能写入完整的保持寄存器。");
+            if (address.Address < 0 || (long)address.Address + data.Length / 2 > 65536)
+                throw new ArgumentOutOfRangeException(nameof(elementCount), "字符串超出 Modbus 地址范围。");
+            EnsureConnected();
+            if ((elementCount & 1) != 0)
+                PlcStringCodec.PreserveRegisterTail(data, elementCount, ReadRegisters(address.Area, address.Address + data.Length / 2 - 1, 1));
+            WriteRegisters(address.Address, data);
+        }
+
+        public void Write(string addressText, PlcDataType dataType, string valueText, int elementOffset)
+        {
+            if (dataType == PlcDataType.String) throw new ArgumentException("字符串写入必须提供标签配置的长度。");
+            EnsureConnected();
+
+            ModbusAddress address = ModbusAddress.Parse(addressText, dataType);
+            if (address.IsReadOnly || dataType == PlcDataType.DiscreteInput || dataType == PlcDataType.DiscreteInputArray)
+                throw new NotSupportedException("Modbus 离散输入和输入寄存器是只读区域，不能写入。");
+
+            if (address.IsBitArea)
+            {
+                if (!ModbusDataCodec.IsBitType(dataType))
+                    throw new NotSupportedException("线圈只能按 BOOL、Coil 或 Coil[] 类型写入。");
+                bool[] values = ModbusDataCodec.EncodeBits(dataType, valueText);
+                ModbusAddress start = address.OffsetBits(PlcDataTypeHelper.IsArray(dataType) ? elementOffset : 0);
+                WriteBits(start.Address, values);
+                return;
+            }
+
+            if (ModbusDataCodec.IsBitOnlyType(dataType))
+                throw new NotSupportedException("Coil/Coil[] 类型只能用于 Modbus 线圈地址。");
+
+            if (IsRegisterBitAccess(address, dataType))
+            {
+                bool[] values = ModbusDataCodec.EncodeBits(dataType, valueText);
+                ModbusAddress start = address.OffsetBits(PlcDataTypeHelper.IsArray(dataType) ? elementOffset : 0);
+                int registerCount = (start.BitIndex + values.Length + 15) / 16;
+                byte[] current = ReadRegisters(start.Area, start.Address, registerCount);
+                ModbusDataCodec.SetRegisterBits(current, start.BitIndex, values);
+                WriteRegisters(start.Address, current);
+                return;
+            }
+
+            int registerOffset = PlcDataTypeHelper.IsArray(dataType) ? ModbusDataCodec.GetRegisterOffset(dataType, elementOffset) : 0;
+            ModbusAddress registerStart = address.OffsetRegisters(registerOffset);
+            byte[] data = ModbusDataCodec.EncodeRegisters(dataType, valueText, _driverOptions.ResolveDataFormat(_options.WordOrder));
+            WriteRegisters(registerStart.Address, data);
+        }
+
+        public void Dispose()
+        {
+            Disconnect();
+        }
+
+        private bool[] ReadBits(ModbusArea area, int startAddress, int count)
+        {
+            return GetAdapter().ReadBits(area == ModbusArea.DiscreteInput, startAddress, count);
+        }
+
+        private byte[] ReadRegisters(ModbusArea area, int startAddress, int registerCount)
+        {
+            return GetAdapter().ReadRegisters(area == ModbusArea.InputRegister, startAddress, registerCount);
+        }
+
+        private void WriteBits(int startAddress, bool[] values)
+        {
+            GetAdapter().WriteBits(startAddress, values);
+        }
+
+        private void WriteRegisters(int startAddress, byte[] data)
+        {
+            GetAdapter().WriteRegisters(startAddress, data);
+        }
+
+
+        private void EnsureConnected()
+        {
+            if (!IsConnected)
+                Connect();
+        }
+
+        private NModbusMasterAdapter GetAdapter()
+        {
+            EnsureConnected();
+            if (_adapter == null)
+                throw new IOException("Modbus RTU adapter is not connected.");
+            return _adapter;
+        }
+
+        private byte GetSlaveId() => ModbusDriverOptions.ValidateSlaveId(_options.Rack);
+
+        private static byte[] BuildAddressCountPdu(byte function, int address, int count)
+        {
+            byte[] pdu = new byte[5];
+            pdu[0] = function;
+            WriteUInt16(pdu, 1, address);
+            WriteUInt16(pdu, 3, count);
+            return pdu;
+        }
+
+        private static bool IsRegisterBitAccess(ModbusAddress address, PlcDataType dataType)
+        {
+            return (dataType == PlcDataType.Bool && address.HasBitIndex) ||
+                   dataType == PlcDataType.BoolArray;
+        }
+
+        private static ushort GetTypeCode(ModbusArea area)
+        {
+            switch (area)
+            {
+                case ModbusArea.Coil:
+                    return 0x0001;
+                case ModbusArea.DiscreteInput:
+                    return 0x0002;
+                case ModbusArea.HoldingRegister:
+                    return 0x0003;
+                case ModbusArea.InputRegister:
+                    return 0x0004;
+                default:
+                    return 0;
+            }
+        }
+
+        private static string GetTypeName(ModbusArea area)
+        {
+            switch (area)
+            {
+                case ModbusArea.Coil:
+                    return "Coil";
+                case ModbusArea.DiscreteInput:
+                    return "Discrete Input";
+                case ModbusArea.HoldingRegister:
+                    return "Holding Register";
+                case ModbusArea.InputRegister:
+                    return "Input Register";
+                default:
+                    return "Unknown";
+            }
+        }
+
+        private static string GetExceptionName(byte code)
+        {
+            switch (code)
+            {
+                case 0x01:
+                    return "Illegal Function";
+                case 0x02:
+                    return "Illegal Data Address";
+                case 0x03:
+                    return "Illegal Data Value";
+                case 0x04:
+                    return "Slave Device Failure";
+                case 0x05:
+                    return "Acknowledge";
+                case 0x06:
+                    return "Slave Device Busy";
+                case 0x0A:
+                    return "Gateway Path Unavailable";
+                case 0x0B:
+                    return "Gateway Target Device Failed To Respond";
+                default:
+                    return "Unknown";
+            }
+        }
+
+        private static void WriteUInt16(byte[] data, int offset, int value)
+        {
+            if (value < 0 || value > 0xFFFF)
+                throw new ArgumentOutOfRangeException("value", "Modbus 地址或数量超出 UInt16 范围。");
+            data[offset] = (byte)(value >> 8);
+            data[offset + 1] = (byte)(value & 0xFF);
+        }
+
+        private static void WriteCrc(byte[] frame, int offset, int count)
+        {
+            ushort crc = ComputeCrc(frame, offset, count);
+            frame[offset + count] = (byte)(crc & 0xFF);
+            frame[offset + count + 1] = (byte)(crc >> 8);
+        }
+
+        private static void ValidateCrc(byte[] frame)
+        {
+            if (frame == null || frame.Length < 4)
+                throw new InvalidOperationException("Modbus RTU 响应长度不足。");
+
+            ushort expected = ComputeCrc(frame, 0, frame.Length - 2);
+            ushort actual = (ushort)(frame[frame.Length - 2] | (frame[frame.Length - 1] << 8));
+            if (expected != actual)
+                throw new InvalidOperationException("Modbus RTU CRC 校验失败。");
+        }
+
+        private static ushort ComputeCrc(byte[] data, int offset, int count)
+        {
+            ushort crc = 0xFFFF;
+            for (int i = 0; i < count; i++)
+            {
+                crc ^= data[offset + i];
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    if ((crc & 0x0001) != 0)
+                        crc = (ushort)((crc >> 1) ^ 0xA001);
+                    else
+                        crc >>= 1;
+                }
+            }
+            return crc;
+        }
+    }
+}
