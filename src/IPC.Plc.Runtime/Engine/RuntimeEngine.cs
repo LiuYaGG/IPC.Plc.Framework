@@ -1385,7 +1385,7 @@ namespace IPC.Runtime.Engine
 
         private async ValueTask<(bool Connected, IPlcClient? Client)> TryEnsureClientAsync(
             DeviceRuntimeState deviceState,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, CancellationToken callerCancellation = default)
         {
             DeviceConfig device = deviceState.Config;
             try { PlcDriverPluginRegistry.EnsureDriverAllowed(device.Connection, device.Protocol); }
@@ -1470,6 +1470,11 @@ namespace IPC.Runtime.Engine
                 }
 
                 return (true, newClient);
+            }
+            catch (Exception ex) when (callerCancellation.IsCancellationRequested && IsCommunicationException(ex))
+            {
+                // The failed connection attempt already scheduled disposal of its own client.
+                throw new OperationCanceledException("连接已取消。", ex, callerCancellation);
             }
             catch (Exception ex)
             {
@@ -1744,6 +1749,16 @@ namespace IPC.Runtime.Engine
 
                 device = candidateDevice;
 
+                if (_deviceStatesById.TryGetValue(candidateDevice.Id, out var state) &&
+                    ReferenceEquals(state.Config, candidateDevice) &&
+                    state.ReadPlan.TryGet(tagId, out var entry) && entry != null &&
+                    TagPath.Normalize(entry.Tag.Id) == tagId &&
+                    (entry.Group != null) == hasGroup && TagPath.Normalize(entry.Group?.Id ?? string.Empty) == groupId)
+                {
+                    tag = entry.Tag;
+                    group = entry.Group;
+                    return true;
+                }
                 if (!hasGroup)
                 {
                     tag = FindTagById(candidateDevice.Tags, tagId);
@@ -1968,7 +1983,8 @@ namespace IPC.Runtime.Engine
 
         private async ValueTask<bool> ReadBatchTagsAsync(
             IPlcClient client, DeviceRuntimeState state, IList<PendingTagRead> reads, DateTime now,
-            int generation, bool subscriptionFallback, CancellationToken cancellationToken, bool recoveryVerification = false)
+            int generation, bool subscriptionFallback, CancellationToken cancellationToken, bool recoveryVerification = false,
+            CancellationToken callerCancellation = default)
         {
             var requests = new List<PlcBatchReadRequest>(reads.Count);
             bool hasAliases = !recoveryVerification && reads.Any(read => read.Definition.SharesRequest);
@@ -2003,6 +2019,11 @@ namespace IPC.Runtime.Engine
                     }, cancellationToken,
                     recoveryVerification ? PlcOperationTimeoutKind.Recovery : PlcOperationTimeoutKind.Batch).ConfigureAwait(false);
             }
+            catch (Exception error) when (callerCancellation.IsCancellationRequested && IsCommunicationException(error))
+            {
+                ReleaseInterruptedClient(state);
+                return false;
+            }
             catch (Exception error)
             {
                 if (!IsCurrentGeneration(generation)) return false;
@@ -2015,7 +2036,7 @@ namespace IPC.Runtime.Engine
                     failed.Add(PlcBatchReadResult.FromFailure(request, error.Message, scope));
                 results = failed;
             }
-            if (!IsCurrentGeneration(generation)) return true;
+            if (!IsCurrentGeneration(generation) || callerCancellation.IsCancellationRequested) return true;
 
             DriverReadTiming timing = DriverReadTiming.Finish(state, driverStarted);
             DateTime receivedUtc = DateTime.UtcNow;
@@ -2076,7 +2097,7 @@ namespace IPC.Runtime.Engine
                         if (resultIndexes != null && read.Definition.SharesRequest && sample.Value is Array array)
                             sample = new PlcReadResult(sample.TypeCode, sample.TypeName, array.Clone())
                             { SourceTimestampUtc = sample.SourceTimestampUtc, IsUncertain = sample.IsUncertain };
-                        ApplyReadSuccess(state, read.Group, read.Tag, sample, false,
+                        read.SampleApplied = ApplyReadSuccess(state, read.Group, read.Tag, sample, false,
                             runtimeGeneration: generation, readDefinition: read.Definition, timing: timing);
                         if (!IsCurrentGeneration(generation)) return true;
                         successfulItems++;
@@ -2164,6 +2185,7 @@ namespace IPC.Runtime.Engine
             public TagConfig Tag { get; }
             public PlcBatchReadRequest Request { get; }
             public bool SchedulePeriodic { get; set; }
+            public bool SampleApplied { get; set; }
         }
 
         private async ValueTask<(bool KeepConnected, bool ReadSucceeded, bool ProtocolResponseConfirmed)> ReadTagAsync(
@@ -2174,7 +2196,8 @@ namespace IPC.Runtime.Engine
             int runtimeGeneration,
             CancellationToken cancellationToken,
             bool recoveryProbe = false,
-            bool scheduled = false)
+            bool scheduled = false,
+            CancellationToken callerCancellation = default)
         {
             DeviceConfig device = deviceState.Config;
             CompiledTagRead definition = deviceState.ReadPlan.Get(tag);
@@ -2209,6 +2232,11 @@ namespace IPC.Runtime.Engine
                     deviceState.Diagnostics.RecordBatch(new(DateTime.UtcNow, definition.Address, definition.Address,
                         1, 1, 1, 0, 0, timing.Value.ReadMs, recoveryProbe ? "Probe" : "Single"));
                 return (true, true, true);
+            }
+            catch (Exception ex) when (callerCancellation.IsCancellationRequested && IsCommunicationException(ex))
+            {
+                ReleaseInterruptedClient(deviceState);
+                return (false, false, false);
             }
             catch (Exception ex)
             {
@@ -2819,7 +2847,7 @@ namespace IPC.Runtime.Engine
                 {
                     await ExecutePlcOperationAsync(
                         deviceState,
-                        token => PlcClientInvoker.InvokeSynchronousAsync(delegate
+                        token => PlcClientInvoker.InvokeSynchronousWriteAsync(delegate
                         {
                             using var observed = delivery.Enter();
                             using var haScope = writeFrame?.Enter();
@@ -2851,7 +2879,7 @@ namespace IPC.Runtime.Engine
                         beforeDispatch?.Invoke();
                         return asyncClient.WriteAsync(ResolveTagAddress(device, tag), tag.DataType, valueText, elementOffset, token);
                     }
-                    return PlcClientInvoker.InvokeSynchronousAsync(() =>
+                    return PlcClientInvoker.InvokeSynchronousWriteAsync(() =>
                     {
                         using var observed = delivery.Enter();
                         using var haScope = writeFrame?.Enter();
@@ -3299,7 +3327,7 @@ namespace IPC.Runtime.Engine
                     await operation(operationCancellation.Token).ConfigureAwait(false);
                     channelLease.RecordSuccess();
                 }
-                catch (Exception ex) when (IsCommunicationException(ex))
+                catch (Exception ex) when (IsCommunicationException(ex) && !(ex is OperationCanceledException && parentToken.IsCancellationRequested))
                 {
                     channelLease.RecordFailure(ex.Message);
                     throw;
@@ -3335,7 +3363,7 @@ namespace IPC.Runtime.Engine
                     channelLease.RecordSuccess();
                     return result;
                 }
-                catch (Exception ex) when (IsCommunicationException(ex))
+                catch (Exception ex) when (IsCommunicationException(ex) && !(ex is OperationCanceledException && parentToken.IsCancellationRequested))
                 {
                     channelLease.RecordFailure(ex.Message);
                     throw;
@@ -4111,6 +4139,9 @@ namespace IPC.Runtime.Engine
 
         private static string BuildWriteValueText(WriteTagRequest request, TagConfig tag)
         {
+            if (PlcTemporal.IsTemporal(tag.DataType))
+                return PlcTemporal.FormatInput(tag.DataType,
+                    string.IsNullOrWhiteSpace(request.ValueText) ? request.Value : request.ValueText);
             if (tag.DataType == PlcDataType.String)
                 return !string.IsNullOrEmpty(request.ValueText) ? request.ValueText : request.Value?.ToString() ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(request.ValueText))
@@ -4205,6 +4236,15 @@ namespace IPC.Runtime.Engine
         {
             errorMessage = string.Empty;
             if (dataType == PlcDataType.String) return true;
+            if (PlcTemporal.IsTemporal(dataType))
+            {
+                try { PlcTemporal.Normalize(dataType, valueText); return true; }
+                catch (Exception ex) when (ex is FormatException or ArgumentException or OverflowException)
+                {
+                    errorMessage = ex.Message;
+                    return false;
+                }
+            }
             if (string.IsNullOrWhiteSpace(valueText))
             {
                 errorMessage = "请输入写入值。";

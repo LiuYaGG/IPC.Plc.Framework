@@ -28,7 +28,7 @@ using IPC.Plc.Communication.ModbusUdp;
 namespace IPC.Plc.Communication.ModbusTcp
 {
 
-    public class ModbusTcpClient : IHaGuardedWriteClient, IPlcClient, IPlcBatchReadClient, IAsyncPlcClient, IAsyncPlcBatchReadClient, IPlcStringWriter
+    public class ModbusTcpClient : IHaGuardedWriteClient, IPlcClient, IPlcBatchReadClient, IAsyncPlcClient, IAsyncPlcBatchReadClient, IPlcStringWriter, IAsyncPlcBatchWriteClient
     {
 
         private readonly PlcConnectionOptions _options;
@@ -263,6 +263,18 @@ namespace IPC.Plc.Communication.ModbusTcp
                 MaxGapPoints = _driverOptions.MaxBatchGapPoints,
                 DataFormat = _driverOptions.ResolveDataFormat(_options.WordOrder)
             }, cancellationToken).ConfigureAwait(false);
+        }
+
+        public int GetBatchWriteCount(IReadOnlyList<PlcBatchWriteRequest> requests, int start)
+            => ModbusBatchWrite.GetCount(requests, start, _driverOptions, _options.WordOrder);
+
+        public async ValueTask<IReadOnlyList<Exception?>> WriteManyAsync(
+            IReadOnlyList<PlcBatchWriteRequest> requests, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = ModbusBatchWrite.Prepare(requests, _driverOptions, _options.WordOrder);
+            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            return await batch.SendAsync(GetAdapter(), cancellationToken).ConfigureAwait(false);
         }
 
         public async ValueTask WriteStringAsync(string addressText, string value, int capacity, int elementOffset, CancellationToken cancellationToken)

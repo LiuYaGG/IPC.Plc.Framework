@@ -225,6 +225,7 @@ namespace IPC.Plc.Communication.VirtualPlc
 
         private static object CreateDefaultValue(PlcDataType dataType, int elementCount)
         {
+            if (PlcTemporal.IsTemporal(dataType)) return PlcTemporal.DefaultText(dataType);
             if (PlcDataTypeHelper.IsArray(dataType))
                 return PlcDataTypeHelper.CreateArray(dataType, Math.Max(1, elementCount));
 
@@ -358,6 +359,8 @@ namespace IPC.Plc.Communication.VirtualPlc
         {
             if (value == null)
                 return CreateDefaultValue(dataType, 1);
+            if (PlcTemporal.IsTemporal(dataType))
+                return PlcTemporal.Normalize(dataType, Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
 
             switch (dataType)
             {

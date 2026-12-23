@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <Deterministic>true</Deterministic>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <PackageId>IPC.Plc.Framework</PackageId>
     <Authors>IPC</Authors>
     <Description>PLC communication, automatic polling and recovery in-process for .NET Framework 4.8.</Description>

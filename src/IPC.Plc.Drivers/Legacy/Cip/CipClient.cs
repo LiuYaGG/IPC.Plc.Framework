@@ -27,7 +27,7 @@ using IPC.Plc.Communication.Core;
 namespace IPC.Plc.Communication.Cip
 {
 
-    public sealed class CipClient : IHaGuardedWriteClient, IPlcClient, IPlcBatchReadClient, IAsyncPlcClient, IAsyncPlcBatchReadClient
+    public sealed partial class CipClient : IHaGuardedWriteClient, IPlcClient, IPlcBatchReadClient, IAsyncPlcClient, IAsyncPlcBatchReadClient, IAsyncPlcBatchWriteClient
     {
         private const ushort CommandRegisterSession = 0x0065;
         private const ushort CommandUnregisterSession = 0x0066;
@@ -44,6 +44,8 @@ namespace IPC.Plc.Communication.Cip
         private readonly int _maxServicesPerPacket;
         private readonly bool _useNativeBoolArrays;
         private readonly bool _useStandardCipString;
+        private readonly bool _allowMultipleWrites = true;
+        private readonly PlcConnectionOptions? _options;
 
         public CipClient(string host, int slot, int timeoutMilliseconds)
         {
@@ -59,6 +61,7 @@ namespace IPC.Plc.Communication.Cip
 
         public CipClient(PlcConnectionOptions options)
         {
+            _options = options;
             Host = options.Host;
             Port = options.Port;
             TimeoutMilliseconds = options.TimeoutMilliseconds;
@@ -71,6 +74,8 @@ namespace IPC.Plc.Communication.Cip
             _maxServicesPerPacket = driverOptions.MaxServicesPerPacket;
             _useNativeBoolArrays = driverOptions.UsesNativeBoolArrays;
             _useStandardCipString = driverOptions.UsesStandardCipString;
+            _allowMultipleWrites = options.Protocol == PlcProtocol.RockwellCip &&
+                driverOptions.ControllerProfile.Equals("Logix", StringComparison.OrdinalIgnoreCase);
         }
 
         public string Host { get; private set; }
@@ -357,8 +362,9 @@ namespace IPC.Plc.Communication.Cip
             return new PlcReadResult(first.TypeCode, first.TypeName, values);
         }
 
-        private static byte[] BuildReadTagRequest(string tagName, PlcDataType dataType, int elementCount)
+        private byte[] BuildReadTagRequest(string tagName, PlcDataType dataType, int elementCount)
         {
+            ValidateTemporal(dataType, elementCount);
             if (elementCount <= 0)
                 throw new ArgumentOutOfRangeException("elementCount");
 
@@ -394,11 +400,12 @@ namespace IPC.Plc.Communication.Cip
             return new PlcReadResult(actualType, CipTypeCodes.ToName(actualType), value);
         }
 
-        private static byte[] BuildReadRequest(string address, PlcDataType dataType, int elementCount)
+        private byte[] BuildReadRequest(string address, PlcDataType dataType, int elementCount)
         {
-            return CipExplicitAddress.IsExplicit(address)
-                ? BuildAttributeRequest(0x0E, address, null)
-                : BuildReadTagRequest(address, dataType, elementCount);
+            if (!CipExplicitAddress.IsExplicit(address))
+                return BuildReadTagRequest(address, dataType, elementCount);
+            PlcTemporal.EnsureSupported(PlcProtocol.EtherNetIp, dataType, null);
+            return BuildAttributeRequest(0x0E, address, null);
         }
 
         private static PlcReadResult DecodeReadResponse(
@@ -422,7 +429,7 @@ namespace IPC.Plc.Communication.Cip
             int elementCount,
             int elementOffset)
         {
-            byte[] response = SendConnectedMessage(BuildAttributeRequest(0x0E, address, null));
+            byte[] response = SendConnectedMessage(BuildReadRequest(address, dataType, elementCount));
             return DecodeReadResponse(response, address, dataType, elementCount, elementOffset);
         }
 
@@ -433,7 +440,7 @@ namespace IPC.Plc.Communication.Cip
             int elementOffset,
             CancellationToken cancellationToken)
         {
-            byte[] request = BuildAttributeRequest(0x0E, address, null);
+            byte[] request = BuildReadRequest(address, dataType, elementCount);
             byte[] response = await SendConnectedMessageAsync(request, cancellationToken).ConfigureAwait(false);
             return DecodeReadResponse(response, address, dataType, elementCount, elementOffset);
         }
@@ -464,11 +471,14 @@ namespace IPC.Plc.Communication.Cip
             }
 
             int elementCount = CipDataCodec.GetElementCount(dataType, valueText, 1);
-            byte[] data = dataType == PlcDataType.String && _useStandardCipString
-                ? CipDataCodec.EncodeStandardCipString(valueText)
-                : CipDataCodec.Encode(dataType, valueText);
+            byte[] data = EncodeTagValue(dataType, valueText);
             WriteTag(tagName, dataType, data, elementCount, elementOffset);
         }
+
+        private byte[] EncodeTagValue(PlcDataType dataType, string valueText) =>
+            dataType == PlcDataType.String && _useStandardCipString
+                ? CipDataCodec.EncodeStandardCipString(valueText)
+                : CipDataCodec.Encode(dataType, valueText);
 
         public async ValueTask WriteTagAsync(
             string tagName,
@@ -484,9 +494,7 @@ namespace IPC.Plc.Communication.Cip
             }
 
             int elementCount = CipDataCodec.GetElementCount(dataType, valueText, 1);
-            byte[] data = dataType == PlcDataType.String && _useStandardCipString
-                ? CipDataCodec.EncodeStandardCipString(valueText)
-                : CipDataCodec.Encode(dataType, valueText);
+            byte[] data = EncodeTagValue(dataType, valueText);
             await WriteTagAsync(tagName, dataType, data, elementCount, elementOffset, cancellationToken).ConfigureAwait(false);
         }
 
@@ -587,8 +595,18 @@ namespace IPC.Plc.Communication.Cip
             ParseCipReply(response, 0xCD);
         }
 
+        private void ValidateTemporal(PlcDataType dataType, int elementCount)
+        {
+            if (!PlcTemporal.IsTemporal(dataType)) return;
+            PlcTemporal.EnsureSupported(PlcProtocol.RockwellCip, dataType, _options);
+            if (elementCount != 1) throw new ArgumentException("Logix 时间类型仅支持单个元素。");
+        }
+
         private byte[] BuildWriteTagRequest(string tagName, PlcDataType dataType, byte[] data, int elementCount)
         {
+            ValidateTemporal(dataType, elementCount);
+            if (PlcTemporal.IsTemporal(dataType) && data.Length != 8)
+                throw new ArgumentException("Logix 时间类型需要 8 字节。", nameof(data));
             if (elementCount <= 0 || elementCount > ushort.MaxValue)
                 throw new ArgumentOutOfRangeException(nameof(elementCount));
 
