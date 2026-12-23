@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 
 namespace IPC.Plc.Framework.Compatibility;
 
-/// <summary>Small CLR 4 equivalents of the BCL operations used by the communication code.</summary>
+/// <summary>为通信层补充 CLR 4 上的基础库兼容实现。 Small CLR 4 equivalents of the BCL operations used by the communication code.</summary>
 internal static partial class Compat
 {
     private static readonly Stopwatch Clock = Stopwatch.StartNew();
